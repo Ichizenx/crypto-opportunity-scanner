@@ -80,6 +80,26 @@ def make_scanner_analysis() -> dict:
     }
 
 
+def make_ict_zone(
+    zone_type: str,
+    quality_score: float,
+    status: str = "ACTIVE",
+) -> dict:
+    """Create a deterministic ICT zone containing the current price."""
+
+    return {
+        "type": zone_type,
+        "direction": "BULLISH",
+        "status": status,
+        "lower": 109.0,
+        "upper": 111.0,
+        "quality_score": quality_score,
+        "quality_coverage": 1.0,
+        "quality_model": "heuristic_v1",
+        "quality_is_probability": False,
+    }
+
+
 def test_adapter_maps_mtf_and_ichimoku_evidence():
     analysis = make_scanner_analysis()
 
@@ -173,3 +193,73 @@ def test_custom_timeframes_are_respected():
     assert set(evidence["ichimoku"]) == set(selected_timeframes)
     assert set(evidence["market_structure"]) == set(selected_timeframes)
     assert set(evidence["ict"]) == set(selected_timeframes)
+
+
+def test_fvg_quality_reaches_signal_engine_through_adapter():
+    high_quality = make_scanner_analysis()
+    low_quality = make_scanner_analysis()
+
+    high_zone = make_ict_zone("FVG", 90.0)
+    low_zone = make_ict_zone("FVG", 20.0)
+
+    high_quality["ict_analysis"]["1h"]["fvg"]["fvgs"] = [
+        high_zone
+    ]
+    low_quality["ict_analysis"]["1h"]["fvg"]["fvgs"] = [
+        low_zone
+    ]
+
+    high_result = analyze_candidate_signal(high_quality)
+    low_result = analyze_candidate_signal(low_quality)
+
+    assert (
+        high_result["component_scores"]["ict"]
+        > low_result["component_scores"]["ict"]
+    )
+
+
+def test_order_block_quality_reaches_signal_engine_through_adapter():
+    high_quality = make_scanner_analysis()
+    low_quality = make_scanner_analysis()
+
+    high_zone = make_ict_zone("ORDER_BLOCK", 90.0)
+    low_zone = make_ict_zone("ORDER_BLOCK", 20.0)
+
+    high_quality["ict_analysis"]["1h"]["order_blocks"][
+        "order_blocks"
+    ] = [high_zone]
+
+    low_quality["ict_analysis"]["1h"]["order_blocks"][
+        "order_blocks"
+    ] = [low_zone]
+
+    high_result = analyze_candidate_signal(high_quality)
+    low_result = analyze_candidate_signal(low_quality)
+
+    assert (
+        high_result["component_scores"]["ict"]
+        > low_result["component_scores"]["ict"]
+    )
+
+
+def test_invalidated_ict_zone_is_not_used_as_active_evidence():
+    analysis = make_scanner_analysis()
+
+    invalidated_zone = make_ict_zone(
+        "FVG",
+        quality_score=100.0,
+        status="INVALIDATED",
+    )
+
+    analysis["ict_analysis"]["1h"]["fvg"]["fvgs"] = [
+        invalidated_zone
+    ]
+
+    result = analyze_candidate_signal(analysis)
+
+    assert result["timeframe_details"]["1h"][
+        "relevant_ict_zones"
+    ] == []
+
+    assert result["component_scores"]["ict"] == 0.0
+    assert result["automatic_trading"] is False
