@@ -202,3 +202,61 @@ def test_evidence_score_is_finite():
         float("inf"),
         float("-inf"),
     )
+def test_higher_ict_quality_increases_ict_component_score():
+    high_quality = make_weighted_evidence()
+    low_quality = make_weighted_evidence()
+
+    high_quality["ict"]["1h"]["fvg"]["fvgs"][0].update({
+        "quality_score": 90,
+        "quality_coverage": 1.0,
+    })
+
+    low_quality["ict"]["1h"]["fvg"]["fvgs"][0].update({
+        "quality_score": 30,
+        "quality_coverage": 1.0,
+    })
+
+    high_result = analyze_evidence(high_quality)
+    low_result = analyze_evidence(low_quality)
+
+    assert (
+        high_result["component_scores"]["ict"]
+        > low_result["component_scores"]["ict"]
+    )
+
+
+def test_lower_ict_quality_coverage_reduces_evidence_coverage():
+    full_coverage = make_weighted_evidence()
+    partial_coverage = make_weighted_evidence()
+
+    full_coverage["ict"]["1h"]["fvg"]["fvgs"][0].update({
+        "quality_score": 80,
+        "quality_coverage": 1.0,
+    })
+
+    partial_coverage["ict"]["1h"]["fvg"]["fvgs"][0].update({
+        "quality_score": 80,
+        "quality_coverage": 0.25,
+    })
+
+    full_result = analyze_evidence(full_coverage)
+    partial_result = analyze_evidence(partial_coverage)
+
+    assert (
+        partial_result["evidence_coverage"]
+        < full_result["evidence_coverage"]
+    )
+
+
+def test_invalid_ict_quality_does_not_receive_full_quality_credit():
+    evidence = make_weighted_evidence()
+
+    evidence["ict"]["1h"]["fvg"]["fvgs"][0].update({
+        "quality_score": 150,
+        "quality_coverage": 1.0,
+    })
+
+    result = analyze_evidence(evidence)
+
+    assert 0 <= result["component_scores"]["ict"] <= 100
+    assert result["automatic_trading"] is False

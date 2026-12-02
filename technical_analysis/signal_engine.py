@@ -191,6 +191,21 @@ def _normalize_zone(
     ):
         return None
 
+    raw_quality = _safe_number(item.get("quality_score"))
+    raw_coverage = _safe_number(item.get("quality_coverage"))
+
+    quality_score = (
+        raw_quality
+        if raw_quality is not None and 0 <= raw_quality <= 100
+        else None
+    )
+
+    quality_coverage = (
+        raw_coverage
+        if raw_coverage is not None and 0 <= raw_coverage <= 1
+        else None
+    )
+
     return {
         "type": expected_type,
         "direction": direction,
@@ -198,9 +213,9 @@ def _normalize_zone(
         "lower": lower,
         "upper": upper,
         "midpoint": (lower + upper) / 2,
+        "quality_score": quality_score,
+        "quality_coverage": quality_coverage,
     }
-
-
 def _normalize_ichimoku(value: Any) -> dict[str, Any]:
     if not isinstance(value, Mapping):
         return {"status": "INVALID_DATA", "trend": "UNKNOWN"}
@@ -437,12 +452,11 @@ def _calculate_structure_component(
         _clamp_score(100.0 * valid_count / len(details)),
     )
 
-
 def _calculate_ict_component(
     details: Mapping[str, Any],
 ) -> tuple[float, float]:
     scores = []
-    valid_count = 0
+    coverage_values = []
 
     for item in details.values():
         fvg = item["fvg"]
@@ -454,20 +468,46 @@ def _calculate_ict_component(
         ):
             continue
 
-        valid_count += 1
         relevant = item["relevant_ict_zones"]
 
-        # A calculated but empty ICT result receives no directional score.
-        scores.append(100.0 if relevant else 0.0)
+        if not relevant:
+            scores.append(0.0)
+            coverage_values.append(1.0)
+            continue
+
+        zone_scores = []
+        zone_coverages = []
+
+        for zone in relevant:
+            quality = zone.get("quality_score")
+            quality_coverage = zone.get("quality_coverage")
+
+            if quality is None or quality_coverage is None:
+                # Legacy evidence: neutral quality, incomplete coverage.
+                zone_scores.append(50.0)
+                zone_coverages.append(0.0)
+                continue
+
+            zone_scores.append(_clamp_score(float(quality)))
+            zone_coverages.append(
+                max(0.0, min(1.0, float(quality_coverage)))
+            )
+
+        if zone_scores:
+            scores.append(sum(zone_scores) / len(zone_scores))
+            coverage_values.append(
+                sum(zone_coverages) / len(zone_coverages)
+            )
 
     if not scores:
         return 0.0, 0.0
 
     return (
         _clamp_score(sum(scores) / len(scores)),
-        _clamp_score(100.0 * valid_count / len(details)),
+        _clamp_score(
+            100.0 * sum(coverage_values) / len(coverage_values)
+        ),
     )
-
 
 def _weighted_evidence_quality(score: float, coverage: float) -> str:
     if coverage >= 75 and score >= 70:

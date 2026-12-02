@@ -10,6 +10,23 @@ from technical_analysis.multi_timeframe import _normalize_candles
 MINIMUM_CANDLES = 4
 DEFAULT_OB_LOOKBACK = 10
 
+# Heuristic quality weights. These are not win probabilities.
+FVG_QUALITY_WEIGHTS = {
+    "impulse_strength": 25.0,
+    "zone_size": 15.0,
+    "fill_condition": 20.0,
+    "freshness": 20.0,
+    "validity": 20.0,
+}
+
+OB_QUALITY_WEIGHTS = {
+    "impulse_strength": 30.0,
+    "zone_size": 15.0,
+    "mitigation_condition": 15.0,
+    "freshness": 20.0,
+    "validity": 20.0,
+}
+
 
 def _safe_number(value: Any) -> float | None:
     """Return a finite float, or None for invalid input."""
@@ -59,6 +76,134 @@ def _invalid_ob_result() -> dict[str, Any]:
         "order_blocks": [],
         "latest_order_block": None,
         "automatic_trading": False,
+    }
+
+
+def _body_percent(candle: dict[str, Any]) -> float | None:
+    """Calculate candle body size as a percentage of its open."""
+    open_price = _safe_number(candle.get("open"))
+    close = _safe_number(candle.get("close"))
+
+    if open_price is None or close is None or open_price <= 0:
+        return None
+
+    return abs(close - open_price) / open_price * 100.0
+
+
+def _strength_score(
+    value: float | None,
+    target_percent: float = 2.0,
+) -> float | None:
+    """Convert a measured percentage into a bounded heuristic score."""
+    if value is None or target_percent <= 0:
+        return None
+
+    if value < 0:
+        return None
+
+    return round(min(100.0, value / target_percent * 100.0), 2)
+
+
+def _zone_size_score(size_percent: float | None) -> float | None:
+    """Score relative zone size without assuming larger is always better."""
+    if size_percent is None or size_percent < 0:
+        return None
+
+    # A zone around 1% of its midpoint reaches the size-score ceiling.
+    return round(min(100.0, size_percent / 1.0 * 100.0), 2)
+
+
+def _freshness_score(
+    formation_index: int,
+    candle_count: int,
+) -> float | None:
+    """Score how recently a zone was formed."""
+    if candle_count <= 0 or formation_index < 0:
+        return None
+
+    if formation_index >= candle_count:
+        return None
+
+    age = candle_count - 1 - formation_index
+    maximum_age = max(1, candle_count - 1)
+
+    score = 100.0 * (1.0 - age / maximum_age)
+
+    return round(min(100.0, max(0.0, score)), 2)
+
+
+def _status_validity_score(status: str) -> float:
+    """Return a heuristic status score."""
+    scores = {
+        "ACTIVE": 100.0,
+        "MITIGATED": 70.0,
+        "FILLED": 50.0,
+        "INVALIDATED": 0.0,
+    }
+
+    return scores.get(status, 0.0)
+
+
+def _calculate_quality(
+    components: dict[str, float | None],
+    weights: dict[str, float],
+    *,
+    status: str,
+) -> dict[str, Any]:
+    """
+    Calculate a weighted heuristic quality score.
+
+    Missing components reduce coverage and are excluded from the
+    weighted average. Invalidated zones receive a strict score cap.
+
+    This score is not a probability of trade success.
+    """
+    available = {
+        name: value
+        for name, value in components.items()
+        if (
+            value is not None
+            and _safe_number(value) is not None
+        )
+    }
+
+    total_weight = sum(weights.values())
+
+    available_weight = sum(
+        weights[name]
+        for name in available
+        if name in weights
+    )
+
+    coverage = (
+        available_weight / total_weight
+        if total_weight > 0
+        else 0.0
+    )
+
+    if available_weight > 0:
+        weighted_score = sum(
+            float(available[name]) * weights[name]
+            for name in available
+            if name in weights
+        ) / available_weight
+    else:
+        weighted_score = 0.0
+
+    if status == "INVALIDATED":
+        weighted_score = min(weighted_score, 25.0)
+
+    weighted_score = min(100.0, max(0.0, weighted_score))
+
+    return {
+        "quality_score": round(weighted_score, 2),
+        "quality_coverage": round(coverage, 4),
+        "quality_components": {
+            name: round(float(value), 2)
+            for name, value in available.items()
+        },
+        "quality_model": "heuristic_v1",
+        "quality_is_probability": False,
     }
 
 
@@ -118,7 +263,7 @@ def _build_fvg(
     lower: float,
     upper: float,
 ) -> dict[str, Any]:
-    """Build a normalized FVG result."""
+    """Build a normalized FVG result with quality evidence."""
     later_candles = candles[index + 1:]
 
     fill_percent = _calculate_fill(
@@ -156,20 +301,50 @@ def _build_fvg(
         status = "ACTIVE"
 
     midpoint = (lower + upper) / 2.0
+    size = upper - lower
 
-    return {
+    size_percent = (
+        (size / midpoint) * 100.0
+        if midpoint > 0
+        else None
+    )
+
+    impulse = _strength_score(
+        _body_percent(candles[index])
+    )
+
+    zone_size = _zone_size_score(size_percent)
+
+    fill_condition = max(0.0, 100.0 - fill_percent)
+
+    freshness = _freshness_score(
+        formation_index=index,
+        candle_count=len(candles),
+    )
+
+    validity = _status_validity_score(status)
+
+    quality = _calculate_quality(
+        {
+            "impulse_strength": impulse,
+            "zone_size": zone_size,
+            "fill_condition": fill_condition,
+            "freshness": freshness,
+            "validity": validity,
+        },
+        FVG_QUALITY_WEIGHTS,
+        status=status,
+    )
+
+    result = {
         "type": "FVG",
         "direction": direction,
         "status": status,
         "lower": lower,
         "upper": upper,
         "midpoint": midpoint,
-        "size": upper - lower,
-        "size_percent": (
-            ((upper - lower) / midpoint) * 100.0
-            if midpoint > 0
-            else None
-        ),
+        "size": size,
+        "size_percent": size_percent,
         "fill_percent": round(fill_percent, 2),
         "current_price": current_price,
         "formation_index": index,
@@ -178,6 +353,10 @@ def _build_fvg(
         "third_candle_timestamp": candles[index].get("timestamp"),
         "automatic_trading": False,
     }
+
+    result.update(quality)
+
+    return result
 
 
 def detect_fvg(
@@ -277,7 +456,7 @@ def _build_order_block(
     displacement_index: int,
     direction: str,
 ) -> dict[str, Any]:
-    """Build an Order Block result."""
+    """Build an Order Block result with quality evidence."""
     block = candles[block_index]
     later_candles = candles[displacement_index + 1:]
 
@@ -337,20 +516,54 @@ def _build_order_block(
         status = "ACTIVE"
 
     midpoint = (lower + upper) / 2.0
+    size = upper - lower
 
-    return {
+    size_percent = (
+        (size / midpoint) * 100.0
+        if midpoint > 0
+        else None
+    )
+
+    impulse = _strength_score(
+        _body_percent(candles[displacement_index])
+    )
+
+    zone_size = _zone_size_score(size_percent)
+
+    mitigation_condition = {
+        "ACTIVE": 100.0,
+        "MITIGATED": 40.0,
+        "INVALIDATED": 0.0,
+    }.get(status)
+
+    freshness = _freshness_score(
+        formation_index=block_index,
+        candle_count=len(candles),
+    )
+
+    validity = _status_validity_score(status)
+
+    quality = _calculate_quality(
+        {
+            "impulse_strength": impulse,
+            "zone_size": zone_size,
+            "mitigation_condition": mitigation_condition,
+            "freshness": freshness,
+            "validity": validity,
+        },
+        OB_QUALITY_WEIGHTS,
+        status=status,
+    )
+
+    result = {
         "type": "ORDER_BLOCK",
         "direction": direction,
         "status": status,
         "lower": lower,
         "upper": upper,
         "midpoint": midpoint,
-        "size": upper - lower,
-        "size_percent": (
-            ((upper - lower) / midpoint) * 100.0
-            if midpoint > 0
-            else None
-        ),
+        "size": size,
+        "size_percent": size_percent,
         "formation_index": block_index,
         "formation_timestamp": block.get("timestamp"),
         "displacement_index": displacement_index,
@@ -360,6 +573,10 @@ def _build_order_block(
         "current_price": _safe_number(candles[-1].get("close")),
         "automatic_trading": False,
     }
+
+    result.update(quality)
+
+    return result
 
 
 def detect_order_blocks(
@@ -468,8 +685,14 @@ def detect_order_blocks(
                 for candle in prior_candles
             ]
 
-            prior_highs = [value for value in prior_highs if value is not None]
-            prior_lows = [value for value in prior_lows if value is not None]
+            prior_highs = [
+                value for value in prior_highs
+                if value is not None
+            ]
+            prior_lows = [
+                value for value in prior_lows
+                if value is not None
+            ]
 
             if not prior_highs or not prior_lows:
                 continue
