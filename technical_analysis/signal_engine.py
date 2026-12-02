@@ -1,8 +1,8 @@
 
 """Evidence-based multi-timeframe signal decision engine.
 
-This module produces LONG, SHORT, or NO_TRADE decisions.
-It does not generate orders or execute trades.
+Combines MTF, Ichimoku, ICT and market-structure evidence.
+Analysis only: no order execution, fabricated prices or probabilities.
 """
 
 from __future__ import annotations
@@ -13,14 +13,20 @@ from typing import Any
 
 DEFAULT_TIMEFRAMES = ("15m", "1h", "4h", "1d")
 
-VALID_TRENDS = {"BULLISH", "BEARISH", "RANGING", "UNKNOWN"}
+VALID_TRENDS = {
+    "BULLISH",
+    "BEARISH",
+    "RANGING",
+    "NEUTRAL",
+    "UNKNOWN",
+}
+DIRECTIONS = {"BULLISH", "BEARISH"}
 
 MINIMUM_VALID_TIMEFRAMES = 3
 MINIMUM_DIRECTIONAL_TIMEFRAMES = 3
 
 
 def _safe_number(value: Any) -> float | None:
-    """Return a finite float or None."""
     try:
         number = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -32,33 +38,59 @@ def _safe_number(value: Any) -> float | None:
     return number
 
 
+def _validate_configuration(
+    timeframes: tuple[str, ...],
+    minimum_valid_timeframes: int,
+    minimum_directional_timeframes: int,
+) -> None:
+    if (
+        not isinstance(timeframes, tuple)
+        or not timeframes
+        or any(
+            not isinstance(tf, str) or not tf.strip()
+            for tf in timeframes
+        )
+        or len(set(timeframes)) != len(timeframes)
+    ):
+        raise ValueError(
+            "timeframes must be a non-empty tuple of unique names"
+        )
+
+    for name, value in (
+        ("minimum_valid_timeframes", minimum_valid_timeframes),
+        ("minimum_directional_timeframes", minimum_directional_timeframes),
+    ):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or not 1 <= value <= len(timeframes)
+        ):
+            raise ValueError(f"{name} is out of range")
+
+
 def _normalize_trend(value: Any) -> str:
-    """Normalize a trend value."""
     if not isinstance(value, str):
         return "UNKNOWN"
 
     trend = value.strip().upper()
-
-    if trend not in VALID_TRENDS:
-        return "UNKNOWN"
-
-    return trend
+    return trend if trend in VALID_TRENDS else "UNKNOWN"
 
 
 def _normalize_timeframe_result(
     timeframe: str,
     result: Any,
 ) -> dict[str, Any]:
-    """Validate one timeframe analysis result."""
+    invalid = {
+        "timeframe": timeframe,
+        "status": "INVALID_DATA",
+        "trend": "UNKNOWN",
+        "score": None,
+        "confidence": None,
+        "price": None,
+    }
+
     if not isinstance(result, Mapping):
-        return {
-            "timeframe": timeframe,
-            "status": "INVALID_DATA",
-            "trend": "UNKNOWN",
-            "score": None,
-            "confidence": None,
-            "price": None,
-        }
+        return invalid
 
     status = str(result.get("status", "UNKNOWN")).upper()
     trend = _normalize_trend(result.get("trend"))
@@ -79,14 +111,7 @@ def _normalize_timeframe_result(
     )
 
     if not valid:
-        return {
-            "timeframe": timeframe,
-            "status": "INVALID_DATA",
-            "trend": "UNKNOWN",
-            "score": None,
-            "confidence": None,
-            "price": None,
-        }
+        return invalid
 
     return {
         "timeframe": timeframe,
@@ -101,44 +126,453 @@ def _normalize_timeframe_result(
 def _calculate_directional_evidence(
     results: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Calculate directional evidence without treating it as probability."""
     valid = [
         item for item in results
         if item["status"] == "CALCULATED"
     ]
 
-    bullish = sum(
-        item["trend"] == "BULLISH" for item in valid
-    )
-    bearish = sum(
-        item["trend"] == "BEARISH" for item in valid
-    )
-    ranging = sum(
-        item["trend"] == "RANGING" for item in valid
-    )
-
-    total = len(valid)
-
-    if total == 0:
-        return {
-            "bullish": bullish,
-            "bearish": bearish,
-            "ranging": ranging,
-            "valid_timeframes": 0,
-            "directional_score": None,
-        }
-
-    directional_score = round(
-        100 * max(bullish, bearish) / total,
-        2,
-    )
+    bullish = sum(item["trend"] == "BULLISH" for item in valid)
+    bearish = sum(item["trend"] == "BEARISH" for item in valid)
 
     return {
         "bullish": bullish,
         "bearish": bearish,
-        "ranging": ranging,
-        "valid_timeframes": total,
-        "directional_score": directional_score,
+        "valid_timeframes": len(valid),
+        "directional_score": (
+            round(100 * max(bullish, bearish) / len(valid), 2)
+            if valid else None
+        ),
+    }
+
+
+def _normalize_zone(
+    item: Any,
+    expected_type: str,
+) -> dict[str, Any] | None:
+    if not isinstance(item, Mapping):
+        return None
+
+    if str(item.get("type", "")).upper() != expected_type:
+        return None
+
+    direction = str(item.get("direction", "")).upper()
+    status = str(item.get("status", "")).upper()
+
+    allowed_statuses = (
+        {"ACTIVE", "FILLED", "INVALIDATED"}
+        if expected_type == "FVG"
+        else {"ACTIVE", "MITIGATED", "INVALIDATED"}
+    )
+
+    lower = _safe_number(item.get("lower"))
+    upper = _safe_number(item.get("upper"))
+
+    if (
+        direction not in DIRECTIONS
+        or status not in allowed_statuses
+        or lower is None
+        or upper is None
+        or lower <= 0
+        or upper <= lower
+    ):
+        return None
+
+    return {
+        "type": expected_type,
+        "direction": direction,
+        "status": status,
+        "lower": lower,
+        "upper": upper,
+        "midpoint": (lower + upper) / 2,
+    }
+
+
+def _normalize_ichimoku(value: Any) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        return {"status": "INVALID_DATA", "trend": "UNKNOWN"}
+
+    trend = _normalize_trend(value.get("trend"))
+
+    tenkan = _safe_number(value.get("tenkan"))
+    kijun = _safe_number(value.get("kijun"))
+    senkou_a = _safe_number(value.get("senkou_a"))
+    senkou_b = _safe_number(value.get("senkou_b"))
+
+    if (
+        trend not in DIRECTIONS
+        or any(
+            item is None or item <= 0
+            for item in (tenkan, kijun, senkou_a, senkou_b)
+        )
+    ):
+        return {"status": "INVALID_DATA", "trend": "UNKNOWN"}
+
+    return {
+        "status": "CALCULATED",
+        "trend": trend,
+        "tenkan": tenkan,
+        "kijun": kijun,
+        "senkou_a": senkou_a,
+        "senkou_b": senkou_b,
+    }
+
+
+def _normalize_market_structure(value: Any) -> dict[str, Any]:
+    invalid = {
+        "status": "INVALID_DATA",
+        "trend": "UNKNOWN",
+        "structure_event": None,
+        "liquidity_sweeps": [],
+    }
+
+    if not isinstance(value, Mapping):
+        return invalid
+
+    status = str(value.get("status", "UNKNOWN")).upper()
+    trend = _normalize_trend(value.get("trend"))
+
+    if status != "CALCULATED" or trend not in (
+        DIRECTIONS | {"RANGING", "NEUTRAL"}
+    ):
+        return invalid
+
+    event = value.get("structure_event")
+    normalized_event = None
+
+    if isinstance(event, Mapping):
+        event_type = str(event.get("type", "")).upper()
+        event_direction = str(event.get("direction", "")).upper()
+        level = _safe_number(event.get("level"))
+
+        if (
+            event_type in {"BOS", "CHOCH"}
+            and event_direction in DIRECTIONS
+            and level is not None
+            and level > 0
+        ):
+            normalized_event = {
+                "type": event_type,
+                "direction": event_direction,
+                "level": level,
+            }
+
+    sweeps = []
+    raw_sweeps = value.get("liquidity_sweeps", [])
+
+    if isinstance(raw_sweeps, list):
+        for sweep in raw_sweeps:
+            if not isinstance(sweep, Mapping):
+                continue
+
+            sweep_type = str(sweep.get("type", "")).upper()
+            level = _safe_number(sweep.get("level"))
+
+            if (
+                sweep_type in {"BULLISH_SWEEP", "BEARISH_SWEEP"}
+                and level is not None
+                and level > 0
+            ):
+                sweeps.append({
+                    "type": sweep_type,
+                    "direction": (
+                        "BULLISH"
+                        if sweep_type == "BULLISH_SWEEP"
+                        else "BEARISH"
+                    ),
+                    "level": level,
+                })
+
+    return {
+        "status": "CALCULATED",
+        "trend": trend,
+        "structure_event": normalized_event,
+        "liquidity_sweeps": sweeps,
+    }
+
+
+def _normalize_ict(value: Any, key: str) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        return {"status": "INVALID_DATA", "zones": []}
+
+    if str(value.get("status", "UNKNOWN")).upper() != "CALCULATED":
+        return {"status": "INVALID_DATA", "zones": []}
+
+    plural_key = "fvgs" if key == "FVG" else "order_blocks"
+    raw_items = value.get(plural_key, [])
+
+    if not isinstance(raw_items, list):
+        return {"status": "INVALID_DATA", "zones": []}
+
+    zones = []
+
+    for item in raw_items:
+        normalized = _normalize_zone(item, key)
+        if normalized is not None:
+            zones.append(normalized)
+
+    return {
+        "status": "CALCULATED",
+        "zones": zones,
+    }
+
+
+def _get_non_directional_reason(
+    results: list[dict[str, Any]],
+) -> str | None:
+    """Block signals only when a valid timeframe is ranging.
+
+    NEUTRAL is allowed and does not independently block a signal.
+    """
+
+    trends = {
+        item["trend"]
+        for item in results
+        if item["status"] == "CALCULATED"
+    }
+
+    if "RANGING" in trends:
+        return "RANGING_MARKET_PRESENT"
+
+    return None
+
+
+def analyze_evidence(
+    evidence: Mapping[str, Any],
+    *,
+    timeframes: tuple[str, ...] = DEFAULT_TIMEFRAMES,
+    minimum_valid_timeframes: int = MINIMUM_VALID_TIMEFRAMES,
+    minimum_directional_timeframes: int = MINIMUM_DIRECTIONAL_TIMEFRAMES,
+) -> dict[str, Any]:
+    """Evaluate MTF, Ichimoku, ICT and market-structure evidence."""
+
+    if not isinstance(evidence, Mapping):
+        raise TypeError("evidence must be a mapping")
+
+    _validate_configuration(
+        timeframes,
+        minimum_valid_timeframes,
+        minimum_directional_timeframes,
+    )
+
+    raw_timeframes = evidence.get("timeframes", {})
+    raw_ichimoku = evidence.get("ichimoku", {})
+    raw_structure = evidence.get("market_structure", {})
+    raw_ict = evidence.get("ict", {})
+
+    if not isinstance(raw_timeframes, Mapping):
+        raw_timeframes = {}
+    if not isinstance(raw_ichimoku, Mapping):
+        raw_ichimoku = {}
+    if not isinstance(raw_structure, Mapping):
+        raw_structure = {}
+    if not isinstance(raw_ict, Mapping):
+        raw_ict = {}
+
+    results = []
+    details = {}
+
+    bullish_support = 0
+    bearish_support = 0
+    ichimoku_bullish = 0
+    ichimoku_bearish = 0
+    structural_confirmation_bullish = 0
+    structural_confirmation_bearish = 0
+    ranging_structure_timeframes = []
+    conflicts = []
+
+    for timeframe in timeframes:
+        mtf = _normalize_timeframe_result(
+            timeframe,
+            raw_timeframes.get(timeframe),
+        )
+
+        ichimoku = _normalize_ichimoku(
+            raw_ichimoku.get(timeframe)
+        )
+
+        structure = _normalize_market_structure(
+            raw_structure.get(timeframe)
+        )
+
+        tf_ict = raw_ict.get(timeframe)
+        if not isinstance(tf_ict, Mapping):
+            tf_ict = {}
+
+        fvg = _normalize_ict(tf_ict.get("fvg"), "FVG")
+        order_blocks = _normalize_ict(
+            tf_ict.get("order_blocks"),
+            "ORDER_BLOCK",
+        )
+
+        price = mtf["price"]
+        directions = []
+
+        if mtf["status"] == "CALCULATED":
+            if mtf["trend"] in DIRECTIONS:
+                directions.append(("MTF", mtf["trend"]))
+
+        if ichimoku["status"] == "CALCULATED":
+            directions.append(("ICHIMOKU", ichimoku["trend"]))
+
+            if ichimoku["trend"] == "BULLISH":
+                ichimoku_bullish += 1
+            else:
+                ichimoku_bearish += 1
+
+        structure_direction = None
+
+        if structure["status"] == "CALCULATED":
+            if structure["trend"] == "RANGING":
+                ranging_structure_timeframes.append(timeframe)
+
+            event = structure["structure_event"]
+
+            if event is not None:
+                structure_direction = event["direction"]
+            elif structure["trend"] in DIRECTIONS:
+                structure_direction = structure["trend"]
+
+            if structure_direction is not None:
+                directions.append(
+                    ("MARKET_STRUCTURE", structure_direction)
+                )
+
+        all_zones = fvg["zones"] + order_blocks["zones"]
+
+        relevant_zones = [
+            zone for zone in all_zones
+            if (
+                zone["status"] == "ACTIVE"
+                and price is not None
+                and zone["lower"] <= price <= zone["upper"]
+            )
+        ]
+
+        ict_directions = {
+            zone["direction"] for zone in relevant_zones
+        }
+
+        if len(ict_directions) == 1:
+            directions.append(
+                ("ICT_ZONE", next(iter(ict_directions)))
+            )
+        elif len(ict_directions) > 1:
+            conflicts.append(timeframe)
+
+        bullish = sum(
+            direction == "BULLISH"
+            for _, direction in directions
+        )
+        bearish = sum(
+            direction == "BEARISH"
+            for _, direction in directions
+        )
+
+        if bullish and bearish and timeframe not in conflicts:
+            conflicts.append(timeframe)
+
+        bullish_support += bullish
+        bearish_support += bearish
+
+        if (
+            structure_direction == "BULLISH"
+            or "BULLISH" in ict_directions
+        ):
+            structural_confirmation_bullish += 1
+
+        if (
+            structure_direction == "BEARISH"
+            or "BEARISH" in ict_directions
+        ):
+            structural_confirmation_bearish += 1
+
+        results.append(mtf)
+
+        details[timeframe] = {
+            "mtf": mtf,
+            "ichimoku": ichimoku,
+            "market_structure": structure,
+            "fvg": fvg,
+            "order_blocks": order_blocks,
+            "relevant_ict_zones": relevant_zones,
+            "bullish_evidence_count": bullish,
+            "bearish_evidence_count": bearish,
+        }
+
+    directional = _calculate_directional_evidence(results)
+
+    signal = "NO_TRADE"
+    reasons = []
+
+    non_directional_reason = _get_non_directional_reason(results)
+
+    if (
+        non_directional_reason is None
+        and ranging_structure_timeframes
+    ):
+        non_directional_reason = "RANGING_MARKET_PRESENT"
+
+    if directional["valid_timeframes"] < minimum_valid_timeframes:
+        reasons.append("INSUFFICIENT_VALID_TIMEFRAMES")
+
+    elif conflicts:
+        reasons.append("CONFLICTING_EVIDENCE")
+
+    elif non_directional_reason:
+        reasons.append(non_directional_reason)
+
+    elif (
+        directional["bullish"] >= minimum_directional_timeframes
+        and ichimoku_bullish >= 2
+        and structural_confirmation_bullish >= 1
+        and bullish_support > bearish_support
+    ):
+        signal = "LONG"
+        reasons.append("BULLISH_EVIDENCE_ALIGNMENT")
+
+    elif (
+        directional["bearish"] >= minimum_directional_timeframes
+        and ichimoku_bearish >= 2
+        and structural_confirmation_bearish >= 1
+        and bearish_support > bullish_support
+    ):
+        signal = "SHORT"
+        reasons.append("BEARISH_EVIDENCE_ALIGNMENT")
+
+    else:
+        reasons.append("INSUFFICIENT_DIRECTIONAL_CONFLUENCE")
+
+    return {
+        "signal": signal,
+        "status": (
+            "DECISION_READY"
+            if signal != "NO_TRADE"
+            else "NO_TRADE"
+        ),
+        "directional_evidence": directional,
+        "evidence_totals": {
+            "bullish": bullish_support,
+            "bearish": bearish_support,
+            "ichimoku_bullish_timeframes": ichimoku_bullish,
+            "ichimoku_bearish_timeframes": ichimoku_bearish,
+            "structural_bullish_timeframes": (
+                structural_confirmation_bullish
+            ),
+            "structural_bearish_timeframes": (
+                structural_confirmation_bearish
+            ),
+        },
+        "timeframe_details": details,
+        "conflicting_timeframes": conflicts,
+        "ranging_structure_timeframes": ranging_structure_timeframes,
+        "reasons": reasons,
+        "entry": None,
+        "stop_loss": None,
+        "targets": [],
+        "risk_reward": None,
+        "probability_of_success": None,
+        "automatic_trading": False,
+        "version": "0.2.3",
     }
 
 
@@ -149,52 +583,18 @@ def generate_signal(
     minimum_valid_timeframes: int = MINIMUM_VALID_TIMEFRAMES,
     minimum_directional_timeframes: int = MINIMUM_DIRECTIONAL_TIMEFRAMES,
 ) -> dict[str, Any]:
-    """Generate an evidence-based directional decision.
+    """Backward-compatible trend-only decision gate."""
 
-    Expected input:
-        {
-            "timeframes": {
-                "15m": {
-                    "status": "CALCULATED",
-                    "trend": "BULLISH",
-                    "score": 80,
-                    "confidence": 0.8,
-                    "price": 100
-                },
-                ...
-            }
-        }
-
-    Confidence is analysis metadata, not probability of trade success.
-    Entry, stop loss and targets are intentionally not generated here.
-    """
     if not isinstance(analysis, Mapping):
         raise TypeError("analysis must be a mapping")
 
-    if (
-        not isinstance(timeframes, tuple)
-        or not timeframes
-        or any(not isinstance(tf, str) or not tf.strip() for tf in timeframes)
-        or len(set(timeframes)) != len(timeframes)
-    ):
-        raise ValueError("timeframes must be a non-empty tuple of unique names")
-
-    if (
-        isinstance(minimum_valid_timeframes, bool)
-        or not isinstance(minimum_valid_timeframes, int)
-        or not 1 <= minimum_valid_timeframes <= len(timeframes)
-    ):
-        raise ValueError("minimum_valid_timeframes is out of range")
-
-    if (
-        isinstance(minimum_directional_timeframes, bool)
-        or not isinstance(minimum_directional_timeframes, int)
-        or not 1 <= minimum_directional_timeframes <= len(timeframes)
-    ):
-        raise ValueError("minimum_directional_timeframes is out of range")
+    _validate_configuration(
+        timeframes,
+        minimum_valid_timeframes,
+        minimum_directional_timeframes,
+    )
 
     raw_timeframes = analysis.get("timeframes")
-
     if not isinstance(raw_timeframes, Mapping):
         raw_timeframes = {}
 
@@ -206,21 +606,22 @@ def generate_signal(
         for timeframe in timeframes
     ]
 
-    evidence = _calculate_directional_evidence(results)
+    directional = _calculate_directional_evidence(results)
 
-    reasons: list[str] = []
+    bullish = directional["bullish"]
+    bearish = directional["bearish"]
+    valid_count = directional["valid_timeframes"]
+
     signal = "NO_TRADE"
+    reasons = []
 
-    valid_count = evidence["valid_timeframes"]
-    bullish = evidence["bullish"]
-    bearish = evidence["bearish"]
-    ranging = evidence["ranging"]
+    non_directional_reason = _get_non_directional_reason(results)
 
     if valid_count < minimum_valid_timeframes:
         reasons.append("INSUFFICIENT_VALID_TIMEFRAMES")
 
-    elif ranging > 0:
-        reasons.append("RANGING_MARKET_PRESENT")
+    elif non_directional_reason:
+        reasons.append(non_directional_reason)
 
     elif bullish >= minimum_directional_timeframes and bearish == 0:
         signal = "LONG"
@@ -235,8 +636,12 @@ def generate_signal(
 
     return {
         "signal": signal,
-        "status": "DECISION_READY" if signal != "NO_TRADE" else "NO_TRADE",
-        "directional_evidence": evidence,
+        "status": (
+            "DECISION_READY"
+            if signal != "NO_TRADE"
+            else "NO_TRADE"
+        ),
+        "directional_evidence": directional,
         "timeframes": results,
         "reasons": reasons,
         "entry": None,
@@ -245,7 +650,7 @@ def generate_signal(
         "risk_reward": None,
         "automatic_trading": False,
         "probability_of_success": None,
-        "version": "0.1.0",
+        "version": "0.1.2",
     }
 
 
@@ -253,5 +658,5 @@ def analyze_signal(
     analysis: Mapping[str, Any],
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Public alias for generate_signal."""
+    """Backward-compatible public alias."""
     return generate_signal(analysis, **kwargs)

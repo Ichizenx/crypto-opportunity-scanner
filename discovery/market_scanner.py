@@ -40,6 +40,9 @@ from technical_analysis.ict import (
     analyze_fvg,
     analyze_order_blocks,
 )
+from technical_analysis.signal_adapter import (
+    analyze_candidate_signal,
+)
 
 
 DEFAULT_BATCH_SIZE = 50
@@ -558,10 +561,11 @@ def attach_opportunity_scores(
     liquidity_results=None,
 ):
     """
-    Attach technical and liquidity evidence.
+    Attach technical and liquidity evidence and evaluate signals.
 
-    Market Structure and ICT are attached as separate analysis
-    because their scoring methods are not yet calibrated.
+    Market Structure and ICT are attached separately because
+    their opportunity-scoring methods are not yet calibrated.
+    Signal analysis uses the independent evidence-based engine.
     """
 
     if not isinstance(candidates, (list, tuple)):
@@ -716,11 +720,47 @@ def attach_opportunity_scores(
             item["ict_analysis"] = {}
             item["ict_errors"] = {}
 
+        # -----------------------------------------------------
+        # 6. Opportunity scoring
+        # -----------------------------------------------------
+
         item["scoring_evidence"] = evidence
 
         item["scoring"] = score_opportunity(
             evidence
         )
+
+        # -----------------------------------------------------
+        # 7. Independent evidence-based signal analysis
+        # -----------------------------------------------------
+
+        signal_input = {
+            "technical_analysis": item.get(
+                "technical_analysis"
+            ),
+            "market_structure_analysis": item.get(
+                "market_structure_analysis",
+                {},
+            ),
+            "ict_analysis": item.get(
+                "ict_analysis",
+                {},
+            ),
+        }
+
+        try:
+            item["signal_analysis"] = analyze_candidate_signal(
+                signal_input
+            )
+
+        except Exception as error:
+            item["signal_analysis"] = {
+                "status": "ERROR",
+                "signal": "NO_TRADE",
+                "reasons": ["SIGNAL_ANALYSIS_ERROR"],
+                "errors": [str(error)],
+                "automatic_trading": False,
+            }
 
         scored_candidates.append(item)
 
