@@ -6,6 +6,7 @@ from filters.dynamic_volume import (
     check_spread,
     check_order_book_depth,
     evaluate_volume,
+    calculate_liquidity_score,
 )
 
 from discovery.exchange_selector import (
@@ -70,6 +71,81 @@ def test_evaluate_volume_pass():
     )
 
     assert result["status"] == "PASS"
+
+
+# ==========================================
+# LIQUIDITY SCORE TESTS
+# ==========================================
+
+def test_liquidity_score_with_complete_data():
+    order_book = {
+        "bids": [[100, 1000]],
+        "asks": [[100.1, 1000]],
+    }
+
+    result = calculate_liquidity_score(
+        current_volume=300,
+        historical_volumes=[100] * 10,
+        bid=100,
+        ask=100.1,
+        order_book=order_book,
+    )
+
+    assert result["status"] == "CALCULATED"
+    assert result["liquidity_score"] is not None
+    assert 0 <= result["liquidity_score"] <= 100
+    assert result["data_coverage"] == 100
+    assert result["confidence"] >= 0.50
+
+
+def test_liquidity_score_with_insufficient_data():
+    result = calculate_liquidity_score(
+        current_volume=None,
+        historical_volumes=[],
+        bid=None,
+        ask=None,
+        order_book={},
+    )
+
+    assert result["status"] == "INSUFFICIENT_DATA"
+    assert result["liquidity_score"] is None
+    assert result["data_coverage"] == 0
+
+
+def test_liquidity_score_does_not_fake_missing_components():
+    result = calculate_liquidity_score(
+        current_volume=300,
+        historical_volumes=[],
+        bid=100,
+        ask=100.1,
+        order_book={},
+    )
+
+    assert result["component_scores"]["relative_volume"] is None
+    assert result["component_scores"]["order_book_depth"] is None
+    assert result["component_scores"]["volume_stability"] is None
+    assert result["liquidity_score"] is None
+
+
+def test_liquidity_score_preserves_component_weights():
+    result = calculate_liquidity_score(
+        current_volume=300,
+        historical_volumes=[100] * 10,
+        bid=100,
+        ask=100.1,
+        order_book={
+            "bids": [[100, 1000]],
+            "asks": [[100.1, 1000]],
+        },
+    )
+
+    components = result["component_scores"]
+
+    assert components["relative_volume"] == 100
+    assert components["spread"] is not None
+    assert components["order_book_depth"] is not None
+    assert components["order_book_balance"] is not None
+    assert components["volume_stability"] == 100
 
 
 # ==========================================
