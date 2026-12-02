@@ -25,6 +25,13 @@ DIRECTIONS = {"BULLISH", "BEARISH"}
 MINIMUM_VALID_TIMEFRAMES = 3
 MINIMUM_DIRECTIONAL_TIMEFRAMES = 3
 
+COMPONENT_WEIGHTS = {
+    "mtf": 30,
+    "ichimoku": 25,
+    "market_structure": 25,
+    "ict": 20,
+}
+
 
 def _safe_number(value: Any) -> float | None:
     try:
@@ -32,10 +39,17 @@ def _safe_number(value: Any) -> float | None:
     except (TypeError, ValueError, OverflowError):
         return None
 
-    if number != number or number in (float("inf"), float("-inf")):
+    if number != number or number in (
+        float("inf"),
+        float("-inf"),
+    ):
         return None
 
     return number
+
+
+def _clamp_score(value: float) -> float:
+    return round(max(0.0, min(100.0, value)), 2)
 
 
 def _validate_configuration(
@@ -319,10 +333,7 @@ def _normalize_ict(value: Any, key: str) -> dict[str, Any]:
 def _get_non_directional_reason(
     results: list[dict[str, Any]],
 ) -> str | None:
-    """Block signals only when a valid timeframe is ranging.
-
-    NEUTRAL is allowed and does not independently block a signal.
-    """
+    """A valid ranging timeframe blocks a directional signal."""
 
     trends = {
         item["trend"]
@@ -336,6 +347,136 @@ def _get_non_directional_reason(
     return None
 
 
+def _calculate_mtf_component(
+    results: list[dict[str, Any]],
+) -> tuple[float, float]:
+    valid = [
+        item for item in results
+        if item["status"] == "CALCULATED"
+    ]
+
+    if not valid:
+        return 0.0, 0.0
+
+    # Confidence directly scales each timeframe's contribution.
+    score = sum(
+        item["score"] * item["confidence"]
+        for item in valid
+    ) / len(valid)
+
+    coverage = 100.0 * len(valid) / len(results)
+    return _clamp_score(score), _clamp_score(coverage)
+
+
+def _calculate_ichimoku_component(
+    details: Mapping[str, Any],
+) -> tuple[float, float]:
+    scores = []
+    valid_count = 0
+
+    for item in details.values():
+        ichi = item["ichimoku"]
+
+        if ichi["status"] != "CALCULATED":
+            continue
+
+        valid_count += 1
+        direction = ichi["trend"]
+
+        if direction == "BULLISH":
+            tenkan_aligned = ichi["tenkan"] > ichi["kijun"]
+            cloud_aligned = ichi["senkou_a"] > ichi["senkou_b"]
+        else:
+            tenkan_aligned = ichi["tenkan"] < ichi["kijun"]
+            cloud_aligned = ichi["senkou_a"] < ichi["senkou_b"]
+
+        score = 50.0
+        score += 25.0 if tenkan_aligned else 0.0
+        score += 25.0 if cloud_aligned else 0.0
+        scores.append(score)
+
+    if not scores:
+        return 0.0, 0.0
+
+    return (
+        _clamp_score(sum(scores) / len(scores)),
+        _clamp_score(100.0 * valid_count / len(details)),
+    )
+
+
+def _calculate_structure_component(
+    details: Mapping[str, Any],
+) -> tuple[float, float]:
+    scores = []
+    valid_count = 0
+
+    for item in details.values():
+        structure = item["market_structure"]
+
+        if structure["status"] != "CALCULATED":
+            continue
+
+        valid_count += 1
+        trend = structure["trend"]
+        event = structure["structure_event"]
+
+        if event is not None:
+            # BOS and CHOCH provide explicit directional evidence.
+            scores.append(100.0)
+        elif trend in DIRECTIONS:
+            scores.append(60.0)
+        else:
+            # Neutral structure is known data, not directional proof.
+            scores.append(50.0)
+
+    if not scores:
+        return 0.0, 0.0
+
+    return (
+        _clamp_score(sum(scores) / len(scores)),
+        _clamp_score(100.0 * valid_count / len(details)),
+    )
+
+
+def _calculate_ict_component(
+    details: Mapping[str, Any],
+) -> tuple[float, float]:
+    scores = []
+    valid_count = 0
+
+    for item in details.values():
+        fvg = item["fvg"]
+        order_blocks = item["order_blocks"]
+
+        if (
+            fvg["status"] != "CALCULATED"
+            or order_blocks["status"] != "CALCULATED"
+        ):
+            continue
+
+        valid_count += 1
+        relevant = item["relevant_ict_zones"]
+
+        # A calculated but empty ICT result receives no directional score.
+        scores.append(100.0 if relevant else 0.0)
+
+    if not scores:
+        return 0.0, 0.0
+
+    return (
+        _clamp_score(sum(scores) / len(scores)),
+        _clamp_score(100.0 * valid_count / len(details)),
+    )
+
+
+def _weighted_evidence_quality(score: float, coverage: float) -> str:
+    if coverage >= 75 and score >= 70:
+        return "HIGH"
+    if coverage >= 50 and score >= 45:
+        return "MEDIUM"
+    return "LOW"
+
+
 def analyze_evidence(
     evidence: Mapping[str, Any],
     *,
@@ -343,7 +484,7 @@ def analyze_evidence(
     minimum_valid_timeframes: int = MINIMUM_VALID_TIMEFRAMES,
     minimum_directional_timeframes: int = MINIMUM_DIRECTIONAL_TIMEFRAMES,
 ) -> dict[str, Any]:
-    """Evaluate MTF, Ichimoku, ICT and market-structure evidence."""
+    """Evaluate evidence with weighted components and conflict checks."""
 
     if not isinstance(evidence, Mapping):
         raise TypeError("evidence must be a mapping")
@@ -499,7 +640,79 @@ def analyze_evidence(
             "bearish_evidence_count": bearish,
         }
 
+    # Calculate weighted component scores and data coverage.
+    mtf_score, mtf_coverage = _calculate_mtf_component(results)
+    ichi_score, ichi_coverage = _calculate_ichimoku_component(details)
+    structure_score, structure_coverage = (
+        _calculate_structure_component(details)
+    )
+    ict_score, ict_coverage = _calculate_ict_component(details)
+
+    component_scores = {
+        "mtf": mtf_score,
+        "ichimoku": ichi_score,
+        "market_structure": structure_score,
+        "ict": ict_score,
+    }
+
+    component_coverages = {
+        "mtf": mtf_coverage,
+        "ichimoku": ichi_coverage,
+        "market_structure": structure_coverage,
+        "ict": ict_coverage,
+    }
+
+    evidence_score = _clamp_score(
+        sum(
+            component_scores[name] * COMPONENT_WEIGHTS[name]
+            for name in COMPONENT_WEIGHTS
+        ) / 100.0
+    )
+
+    evidence_coverage = _clamp_score(
+        sum(
+            component_coverages[name] * COMPONENT_WEIGHTS[name]
+            for name in COMPONENT_WEIGHTS
+        ) / 100.0
+    )
+
+    evidence_quality = _weighted_evidence_quality(
+        evidence_score,
+        evidence_coverage,
+    )
+
     directional = _calculate_directional_evidence(results)
+
+    # Explicit CHOCH events are treated as potential reversal evidence.
+    # An opposing CHOCH must not be hidden by the broader trend label.
+    choch_conflicts = []
+
+    for timeframe, item in details.items():
+        event = item["market_structure"]["structure_event"]
+
+        if event is None or event["type"] != "CHOCH":
+            continue
+
+        event_direction = event["direction"]
+
+        if (
+            item["mtf"]["status"] == "CALCULATED"
+            and item["mtf"]["trend"] in DIRECTIONS
+            and item["mtf"]["trend"] != event_direction
+        ):
+            choch_conflicts.append(timeframe)
+            continue
+
+        ichi = item["ichimoku"]
+        if (
+            ichi["status"] == "CALCULATED"
+            and ichi["trend"] != event_direction
+        ):
+            choch_conflicts.append(timeframe)
+
+    for timeframe in choch_conflicts:
+        if timeframe not in conflicts:
+            conflicts.append(timeframe)
 
     signal = "NO_TRADE"
     reasons = []
@@ -542,6 +755,19 @@ def analyze_evidence(
     else:
         reasons.append("INSUFFICIENT_DIRECTIONAL_CONFLUENCE")
 
+    if signal == "NO_TRADE" and evidence_coverage < 100:
+        reasons.append("INCOMPLETE_EVIDENCE_COVERAGE")
+
+    if choch_conflicts:
+        reasons.append("OPPOSING_CHOCH_DETECTED")
+
+    direction_alignment = "NEUTRAL"
+
+    if bullish_support > bearish_support:
+        direction_alignment = "BULLISH"
+    elif bearish_support > bullish_support:
+        direction_alignment = "BEARISH"
+
     return {
         "signal": signal,
         "status": (
@@ -549,6 +775,7 @@ def analyze_evidence(
             if signal != "NO_TRADE"
             else "NO_TRADE"
         ),
+        "version": "0.3.0",
         "directional_evidence": directional,
         "evidence_totals": {
             "bullish": bullish_support,
@@ -562,6 +789,13 @@ def analyze_evidence(
                 structural_confirmation_bearish
             ),
         },
+        "component_scores": component_scores,
+        "component_weights": dict(COMPONENT_WEIGHTS),
+        "component_coverages": component_coverages,
+        "evidence_score": evidence_score,
+        "evidence_coverage": evidence_coverage,
+        "evidence_quality": evidence_quality,
+        "direction_alignment": direction_alignment,
         "timeframe_details": details,
         "conflicting_timeframes": conflicts,
         "ranging_structure_timeframes": ranging_structure_timeframes,
@@ -572,7 +806,6 @@ def analyze_evidence(
         "risk_reward": None,
         "probability_of_success": None,
         "automatic_trading": False,
-        "version": "0.2.3",
     }
 
 
@@ -652,7 +885,6 @@ def generate_signal(
         "probability_of_success": None,
         "version": "0.1.2",
     }
-
 
 def analyze_signal(
     analysis: Mapping[str, Any],
