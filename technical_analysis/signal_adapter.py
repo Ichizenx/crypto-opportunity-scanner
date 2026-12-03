@@ -3,6 +3,9 @@
 
 This module only transforms existing analysis data.
 It does not fetch market data, invent values, or execute trades.
+
+MTF, Ichimoku, market-structure and ICT conflict detection is
+performed by the signal engine, not by this adapter.
 """
 
 from __future__ import annotations
@@ -18,7 +21,41 @@ from technical_analysis.signal_engine import (
 
 def _mapping(value: Any) -> Mapping[str, Any]:
     """Return a mapping or an empty mapping."""
-    return value if isinstance(value, Mapping) else {}
+    if isinstance(value, Mapping):
+        return value
+    return {}
+
+
+def _copy_mapping(value: Any) -> dict[str, Any]:
+    """Return a shallow dictionary copy of mapping data."""
+    return dict(_mapping(value))
+
+
+def _validate_timeframes(
+    timeframes: tuple[str, ...],
+) -> tuple[str, ...]:
+    """Validate and normalize the requested timeframe sequence."""
+
+    if not isinstance(timeframes, (tuple, list)):
+        raise TypeError("timeframes must be a tuple or list")
+
+    normalized = tuple(timeframes)
+
+    if not normalized:
+        raise ValueError("timeframes must not be empty")
+
+    if any(
+        not isinstance(timeframe, str) or not timeframe.strip()
+        for timeframe in normalized
+    ):
+        raise ValueError(
+            "every timeframe must be a non-empty string"
+        )
+
+    if len(set(normalized)) != len(normalized):
+        raise ValueError("timeframes must not contain duplicates")
+
+    return normalized
 
 
 def build_signal_evidence(
@@ -34,11 +71,14 @@ def build_signal_evidence(
       - ict_analysis
 
     Missing or malformed evidence is passed as empty data.
-    No market values are calculated or fabricated here.
+    Existing evidence is copied without calculating or fabricating
+    market values.
     """
 
     if not isinstance(analysis, Mapping):
         raise TypeError("analysis must be a mapping")
+
+    timeframes = _validate_timeframes(timeframes)
 
     technical = _mapping(analysis.get("technical_analysis"))
     raw_timeframes = _mapping(technical.get("timeframes"))
@@ -46,6 +86,7 @@ def build_signal_evidence(
     raw_structure = _mapping(
         analysis.get("market_structure_analysis")
     )
+
     raw_ict = _mapping(analysis.get("ict_analysis"))
 
     mtf_evidence: dict[str, Any] = {}
@@ -54,30 +95,43 @@ def build_signal_evidence(
     ict_evidence: dict[str, Any] = {}
 
     for timeframe in timeframes:
-        mtf_result = _mapping(raw_timeframes.get(timeframe))
+        mtf_result = _copy_mapping(
+            raw_timeframes.get(timeframe)
+        )
 
-        mtf_evidence[timeframe] = dict(mtf_result)
+        mtf_evidence[timeframe] = mtf_result
 
-        indicators = _mapping(mtf_result.get("indicators"))
-        ichimoku = _mapping(indicators.get("ichimoku"))
+        indicators = _mapping(
+            mtf_result.get("indicators")
+        )
 
-        ichimoku_evidence[timeframe] = dict(ichimoku)
+        ichimoku = _copy_mapping(
+            indicators.get("ichimoku")
+        )
 
-        structure_result = _mapping(
+        ichimoku_evidence[timeframe] = ichimoku
+
+        structure_result = _copy_mapping(
             raw_structure.get(timeframe)
         )
-        structure_evidence[timeframe] = dict(structure_result)
 
-        ict_result = _mapping(raw_ict.get(timeframe))
+        structure_evidence[timeframe] = structure_result
 
-        fvg_result = _mapping(ict_result.get("fvg"))
-        order_block_result = _mapping(
+        ict_result = _mapping(
+            raw_ict.get(timeframe)
+        )
+
+        fvg_result = _copy_mapping(
+            ict_result.get("fvg")
+        )
+
+        order_block_result = _copy_mapping(
             ict_result.get("order_blocks")
         )
 
         ict_evidence[timeframe] = {
-            "fvg": dict(fvg_result),
-            "order_blocks": dict(order_block_result),
+            "fvg": fvg_result,
+            "order_blocks": order_block_result,
         }
 
     return {
@@ -94,7 +148,19 @@ def analyze_candidate_signal(
     timeframes: tuple[str, ...] = DEFAULT_TIMEFRAMES,
     **kwargs: Any,
 ) -> dict[str, Any]:
-    """Build evidence and evaluate one scanner candidate."""
+    """Build evidence and evaluate one scanner candidate.
+
+    Conflict fields are produced by analyze_evidence, including:
+      - conflict_severity
+      - mtf_conflicts
+      - ict_conflicting_timeframes
+      - conflict_penalty
+      - adjusted_evidence_score
+
+    This adapter does not independently calculate these values.
+    """
+
+    timeframes = _validate_timeframes(timeframes)
 
     evidence = build_signal_evidence(
         analysis,
@@ -106,4 +172,3 @@ def analyze_candidate_signal(
         timeframes=timeframes,
         **kwargs,
     )
-
