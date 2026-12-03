@@ -55,6 +55,16 @@ ICT_MIN_GAP_PERCENT = 0.0
 ICT_OB_LOOKBACK = 10
 ICT_MIN_DISPLACEMENT_PERCENT = 0.5
 
+VALID_SIGNALS = ("LONG", "SHORT", "NO_TRADE")
+
+VALID_CONFLICT_SEVERITIES = (
+    "NONE",
+    "LOW",
+    "MEDIUM",
+    "HIGH",
+    "CRITICAL",
+)
+
 
 def _chunks(items, size):
     """Yield fixed-size batches."""
@@ -96,6 +106,19 @@ def _safe_nonnegative_float(value):
     return None
 
 
+def _safe_string_list(value):
+    """Return a clean list of non-empty strings."""
+
+    if not isinstance(value, (list, tuple)):
+        return []
+
+    return [
+        item.strip()
+        for item in value
+        if isinstance(item, str) and item.strip()
+    ]
+
+
 def _get_market_metadata(markets):
     """Return dictionary-shaped market metadata."""
 
@@ -107,6 +130,88 @@ def _get_market_metadata(markets):
         for symbol, metadata in markets.items()
         if isinstance(metadata, dict)
     }
+
+
+def _apply_signal_fields(candidate, signal_analysis):
+    """Expose signal-engine output in the candidate report."""
+
+    if not isinstance(signal_analysis, dict):
+        signal_analysis = {
+            "status": "ERROR",
+            "signal": "NO_TRADE",
+            "reasons": ["INVALID_SIGNAL_ENGINE_OUTPUT"],
+            "errors": ["Signal engine returned an invalid result."],
+            "automatic_trading": False,
+        }
+
+    signal = signal_analysis.get("signal")
+
+    if signal not in VALID_SIGNALS:
+        signal = "NO_TRADE"
+
+    severity = signal_analysis.get("conflict_severity")
+
+    if severity not in VALID_CONFLICT_SEVERITIES:
+        severity = None
+
+    candidate["signal_analysis"] = signal_analysis
+
+    # Main decision fields.
+    candidate["signal"] = signal
+    candidate["signal_status"] = signal_analysis.get(
+        "status",
+        "UNKNOWN",
+    )
+
+    # Multi-timeframe and ICT conflicts.
+    candidate["conflict_severity"] = severity
+
+    candidate["mtf_conflicts"] = _safe_string_list(
+        signal_analysis.get("mtf_conflicts")
+    )
+
+    candidate["conflicting_timeframes"] = _safe_string_list(
+        signal_analysis.get("conflicting_timeframes")
+    )
+
+    candidate["ict_conflicting_timeframes"] = _safe_string_list(
+        signal_analysis.get("ict_conflicting_timeframes")
+    )
+
+    # Evidence and conflict scoring.
+    candidate["evidence_score"] = signal_analysis.get(
+        "evidence_score"
+    )
+
+    candidate["adjusted_evidence_score"] = signal_analysis.get(
+        "adjusted_evidence_score"
+    )
+
+    candidate["evidence_coverage"] = signal_analysis.get(
+        "evidence_coverage"
+    )
+
+    candidate["evidence_quality"] = signal_analysis.get(
+        "evidence_quality"
+    )
+
+    candidate["conflict_penalty"] = signal_analysis.get(
+        "conflict_penalty"
+    )
+
+    # Decision explanations.
+    candidate["signal_reasons"] = _safe_string_list(
+        signal_analysis.get("reasons")
+    )
+
+    candidate["signal_errors"] = _safe_string_list(
+        signal_analysis.get("errors")
+    )
+
+    # This scanner is analysis-only.
+    candidate["automatic_trading"] = False
+
+    return candidate
 
 
 def scan_exchange(exchange_id, market_type="spot"):
@@ -565,7 +670,13 @@ def attach_opportunity_scores(
 
     Market Structure and ICT are attached separately because
     their opportunity-scoring methods are not yet calibrated.
-    Signal analysis uses the independent evidence-based engine.
+
+    The independent signal engine evaluates the available MTF,
+    Ichimoku, Market Structure and ICT evidence.
+
+    Its complete result is retained in signal_analysis, while
+    important decision and conflict fields are exposed directly
+    on each candidate for reporting and downstream consumers.
     """
 
     if not isinstance(candidates, (list, tuple)):
@@ -731,7 +842,7 @@ def attach_opportunity_scores(
         )
 
         # -----------------------------------------------------
-        # 7. Independent evidence-based signal analysis
+        # 7. Evidence-based signal analysis
         # -----------------------------------------------------
 
         signal_input = {
@@ -749,18 +860,28 @@ def attach_opportunity_scores(
         }
 
         try:
-            item["signal_analysis"] = analyze_candidate_signal(
+            signal_analysis = analyze_candidate_signal(
                 signal_input
             )
 
+            if not isinstance(signal_analysis, dict):
+                raise TypeError(
+                    "Signal engine returned a non-dictionary result."
+                )
+
         except Exception as error:
-            item["signal_analysis"] = {
+            signal_analysis = {
                 "status": "ERROR",
                 "signal": "NO_TRADE",
                 "reasons": ["SIGNAL_ANALYSIS_ERROR"],
                 "errors": [str(error)],
                 "automatic_trading": False,
             }
+
+        _apply_signal_fields(
+            item,
+            signal_analysis,
+        )
 
         scored_candidates.append(item)
 
@@ -802,6 +923,75 @@ def build_scoring_summary(candidates):
 
         elif status == "INSUFFICIENT_DATA":
             summary["insufficient_data"] += 1
+
+    return summary
+
+
+def build_signal_summary(candidates):
+    """Summarize signal decisions and conflict severity."""
+
+    summary = {
+        "total": 0,
+        "analyzed": 0,
+        "errors": 0,
+        "signals": {
+            "LONG": 0,
+            "SHORT": 0,
+            "NO_TRADE": 0,
+        },
+        "conflict_severity": {
+            severity: 0
+            for severity in VALID_CONFLICT_SEVERITIES
+        },
+        "mtf_conflict_candidates": 0,
+        "ict_conflict_candidates": 0,
+    }
+
+    if not isinstance(candidates, (list, tuple)):
+        return summary
+
+    for candidate in candidates:
+
+        if not isinstance(candidate, dict):
+            continue
+
+        summary["total"] += 1
+
+        signal = candidate.get("signal", "NO_TRADE")
+
+        if signal not in VALID_SIGNALS:
+            signal = "NO_TRADE"
+
+        summary["signals"][signal] += 1
+
+        signal_status = candidate.get(
+            "signal_status",
+            "UNKNOWN",
+        )
+
+        if signal_status == "ERROR":
+            summary["errors"] += 1
+        else:
+            summary["analyzed"] += 1
+
+        severity = candidate.get("conflict_severity")
+
+        if severity in VALID_CONFLICT_SEVERITIES:
+            summary["conflict_severity"][severity] += 1
+
+        mtf_conflicts = _safe_string_list(
+            candidate.get("mtf_conflicts")
+        )
+
+        ict_conflicts = _safe_string_list(
+            candidate.get("ict_conflicting_timeframes")
+        )
+
+        if mtf_conflicts:
+            summary["mtf_conflict_candidates"] += 1
+
+        if ict_conflicts:
+            summary["ict_conflict_candidates"] += 1
 
     return summary
 
@@ -852,6 +1042,10 @@ def run_market_scan(
         scored_candidates
     )
 
+    signal_summary = build_signal_summary(
+        scored_candidates
+    )
+
     return {
         "market_type": "spot",
         "status": scan["status"],
@@ -861,6 +1055,7 @@ def run_market_scan(
         "candidates": scored_candidates,
         "ranked_opportunities": ranked,
         "scoring_summary": scoring_summary,
+        "signal_summary": signal_summary,
         "asset_groups": groups,
         "asset_group_summary": group_summary,
         "liquidity_results": liquidity_results,
