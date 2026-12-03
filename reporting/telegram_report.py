@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from typing import Any
+import math
 
 
 VALID_SIGNALS = {"LONG", "SHORT", "NO_TRADE"}
@@ -33,7 +34,7 @@ def _mapping(value: Any) -> dict:
 
 
 def _text(value: Any, default: str = "Unknown") -> str:
-    """Return a safe, non-empty text value."""
+    """Return safe, non-empty text."""
     if value is None:
         return default
 
@@ -42,8 +43,9 @@ def _text(value: Any, default: str = "Unknown") -> str:
 
 
 def _number(value: Any, digits: int = 2) -> str:
-    """Format a finite numeric value without inventing missing data."""
-    import math
+    """Format a finite numeric value."""
+    if isinstance(value, bool):
+        return "N/A"
 
     try:
         number = float(value)
@@ -74,6 +76,23 @@ def _format_list(value: Any) -> str:
     return ", ".join(items) if items else "N/A"
 
 
+def _summary_value(
+    summary: dict,
+    group: str,
+    key: str,
+    default: str = "0",
+) -> str:
+    """Read a summary value from nested or flat structures."""
+    nested = _mapping(summary.get(group))
+
+    value = nested.get(key)
+
+    if value is None:
+        value = summary.get(key)
+
+    return _text(value, default)
+
+
 def _candidate_title(candidate: dict) -> str:
     """Build a candidate title."""
     symbol = _text(candidate.get("symbol"), "Unknown symbol")
@@ -82,7 +101,10 @@ def _candidate_title(candidate: dict) -> str:
     return f"{symbol} | {exchange}"
 
 
-def format_candidate(candidate: dict, rank: int | None = None) -> str:
+def format_candidate(
+    candidate: dict,
+    rank: int | None = None,
+) -> str:
     """Format one candidate's signal and evidence fields."""
     if not isinstance(candidate, dict):
         return "Invalid candidate"
@@ -149,6 +171,7 @@ def format_candidate(candidate: dict, rank: int | None = None) -> str:
     )
 
     reasons = _string_list(candidate.get("signal_reasons"))
+
     lines.append(
         "Reasons: "
         + ("; ".join(reasons) if reasons else "N/A")
@@ -165,11 +188,8 @@ def format_candidate(candidate: dict, rank: int | None = None) -> str:
 
 
 def build_signal_summary_text(summary: dict) -> str:
-    """Format the aggregate signal summary."""
+    """Format aggregate signal and conflict statistics."""
     summary = _mapping(summary)
-
-    signals = _mapping(summary.get("signals"))
-    severity = _mapping(summary.get("conflict_severity"))
 
     lines = [
         "📊 SIGNAL SUMMARY",
@@ -178,9 +198,9 @@ def build_signal_summary_text(summary: dict) -> str:
         f"Errors: {_text(summary.get('errors'), '0')}",
         "",
         "Signals:",
-        f"LONG: {_text(signals.get('LONG'), '0')}",
-        f"SHORT: {_text(signals.get('SHORT'), '0')}",
-        f"NO_TRADE: {_text(signals.get('NO_TRADE'), '0')}",
+        f"LONG: {_summary_value(summary, 'signals', 'LONG')}",
+        f"SHORT: {_summary_value(summary, 'signals', 'SHORT')}",
+        f"NO_TRADE: {_summary_value(summary, 'signals', 'NO_TRADE')}",
         "",
         "Conflict severity:",
     ]
@@ -192,7 +212,9 @@ def build_signal_summary_text(summary: dict) -> str:
         "HIGH",
         "CRITICAL",
     ):
-        lines.append(f"{name}: {_text(severity.get(name), '0')}")
+        lines.append(
+            f"{name}: {_summary_value(summary, 'conflict_severity', name)}"
+        )
 
     lines.extend([
         "",
@@ -206,7 +228,7 @@ def build_signal_summary_text(summary: dict) -> str:
 
 
 def _split_text(text: str, max_length: int) -> list[str]:
-    """Split long reports without cutting a line when possible."""
+    """Split long reports while preserving complete lines when possible."""
     if max_length < 100:
         raise ValueError("max_length must be at least 100")
 
@@ -232,6 +254,7 @@ def _split_text(text: str, max_length: int) -> list[str]:
         if len(proposed) > max_length:
             if current:
                 chunks.append(current)
+
             current = line
         else:
             current = proposed
@@ -246,16 +269,20 @@ def build_telegram_report(
     scan_result: dict,
     max_message_length: int = DEFAULT_MAX_MESSAGE_LENGTH,
 ) -> list[str]:
-    """Build Telegram-ready report messages from a scan result.
+    """Build Telegram-ready messages from an existing scan result.
 
-    This function only formats already available data.
+    This function only formats available data.
     It never scans markets or sends Telegram messages.
     """
     if not isinstance(scan_result, dict):
         raise TypeError("scan_result must be a dictionary")
 
-    if max_message_length < 100:
-        raise ValueError("max_message_length must be at least 100")
+    if (
+        isinstance(max_message_length, bool)
+        or not isinstance(max_message_length, int)
+        or max_message_length < 100
+    ):
+        raise ValueError("max_message_length must be an integer >= 100")
 
     candidates = scan_result.get("ranked_opportunities")
 
@@ -278,20 +305,36 @@ def build_telegram_report(
         f"Generated: {timestamp}",
         f"Market: {_text(scan_result.get('market_type'), 'spot').upper()}",
         f"Scan status: {_text(scan_result.get('status'))}",
-        f"Total candidates: {_text(scan_result.get('total_candidates'), str(len(candidates)))}",
-        f"Successful exchanges: {_text(scan_result.get('successful_exchanges'), 'N/A')}",
-        f"Scan duration: {_number(scan_result.get('duration_seconds'))} seconds",
+        (
+            "Total candidates: "
+            + _text(
+                scan_result.get("total_candidates"),
+                str(len(candidates)),
+            )
+        ),
+        (
+            "Successful exchanges: "
+            + _text(scan_result.get("successful_exchanges"), "N/A")
+        ),
+        (
+            "Scan duration: "
+            + _number(scan_result.get("duration_seconds"))
+            + " seconds"
+        ),
         "",
         build_signal_summary_text(signal_summary),
         "",
         "📋 CANDIDATE DETAILS",
     ]
 
-    if candidates:
-        for index, candidate in enumerate(candidates, start=1):
-            if not isinstance(candidate, dict):
-                continue
+    valid_candidates = [
+        candidate
+        for candidate in candidates
+        if isinstance(candidate, dict)
+    ]
 
+    if valid_candidates:
+        for index, candidate in enumerate(valid_candidates, start=1):
             sections.append(
                 format_candidate(candidate, rank=index)
             )
@@ -305,9 +348,7 @@ def build_telegram_report(
         "This report contains analysis only.",
     ])
 
-    full_text = "\n".join(sections)
-
     return _split_text(
-        full_text,
+        "\n".join(sections),
         max_message_length,
     )
