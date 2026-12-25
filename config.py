@@ -89,6 +89,27 @@ USE_COINMARKETCAP = True
 USE_COINGECKO = True
 
 # ------------------------------------------
+# FULL ASSET UNIVERSE: CMC + DEX
+# ------------------------------------------
+
+ENABLE_CMC_UNIVERSE_DISCOVERY = True
+CMC_KEYLESS_MODE = True
+CMC_LISTING_PAGE_SIZE = 200
+CMC_MAX_LISTING_PAGES = 100
+CMC_REQUEST_DELAY_SECONDS = 0.5
+
+ENABLE_DEX_UNIVERSE_DISCOVERY = True
+DEX_DISCOVERY_PAGE_SIZE = 100
+DEX_MAX_DISCOVERY_PAGES = 20
+
+# DEX assets are discovery candidates only until contract,
+# pool liquidity, security and swap activity are independently verified.
+DEX_REQUIRE_SECURITY_CHECK = True
+DEX_MIN_POOL_LIQUIDITY_USD = 50000
+DEX_MIN_24H_VOLUME_USD = 25000
+DEX_MAX_TOP10_HOLDER_SHARE_PERCENT = 50
+
+# ------------------------------------------
 # DYNAMIC VOLUME FILTER
 # ------------------------------------------
 
