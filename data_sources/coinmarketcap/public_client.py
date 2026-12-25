@@ -206,7 +206,7 @@ class CoinMarketCapPublicClient:
         for page_number in range(1, max_pages + 1):
             try:
                 payload = self._get(
-                    "/v4/dex/spot-pairs/latest",
+                    "/v4.1/dex/spot-pairs/latest",
                     {"start": start, "limit": page_size},
                 )
                 batch = self._records(payload)
